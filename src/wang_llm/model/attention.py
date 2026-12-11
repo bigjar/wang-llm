@@ -1,4 +1,4 @@
-"""Grouped-Query Attention (GQA) with optional QK-Norm, PyTorch SDPA, and KV-Cache."""
+"""Grouped-Query Attention (GQA) with optional QK-Norm, DSA Lightning Indexer, SDPA, and KV-Cache."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from torch import nn
 
 from wang_llm.model.cache import KVCache
 from wang_llm.model.config import ModelConfig
+from wang_llm.model.dsa import LightningIndexer
 from wang_llm.model.norm import RMSNorm
 from wang_llm.model.rope import apply_rotary_pos_emb
 
@@ -29,7 +30,7 @@ def repeat_kv(x: torch.Tensor, num_groups: int) -> torch.Tensor:
 
 
 class GroupedQueryAttention(nn.Module):
-    """Multi-head / Grouped-Query Self-Attention with optional QK-Norm (Qwen3 / Gemma-3)."""
+    """Multi-head / Grouped-Query Self-Attention with optional QK-Norm and DeepSeek Sparse Attention."""
 
     def __init__(self, config: ModelConfig, layer_idx: int) -> None:
         super().__init__()
@@ -54,6 +55,18 @@ class GroupedQueryAttention(nn.Module):
             self.q_norm = None
             self.k_norm = None
 
+        if config.use_dsa:
+            self.dsa_indexer: LightningIndexer | None = LightningIndexer(
+                hidden_size=self.hidden_size,
+                index_heads=config.dsa_index_heads,
+                index_head_dim=config.dsa_index_head_dim,
+                top_k=config.dsa_top_k,
+                max_position_embeddings=config.max_position_embeddings,
+                rope_theta=config.rope_theta,
+            )
+        else:
+            self.dsa_indexer = None
+
         self.resid_dropout = (
             nn.Dropout(config.hidden_dropout) if config.hidden_dropout > 0.0 else nn.Identity()
         )
@@ -66,8 +79,22 @@ class GroupedQueryAttention(nn.Module):
         attn_mask: torch.Tensor | None = None,
         is_causal: bool = True,
         kv_cache: KVCache | None = None,
+        position_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bsz, q_len, _ = x.shape
+
+        if self.dsa_indexer is not None and position_ids is not None:
+            past_len = kv_cache.layer_seq_lens[self.layer_idx] if kv_cache is not None else 0
+            cached_k = kv_cache.dsa_k_cache.get(self.layer_idx) if kv_cache is not None else None
+            attn_mask, k_idx_full = self.dsa_indexer.build_sparse_mask(
+                x=x,
+                position_ids=position_ids,
+                base_mask=attn_mask,
+                past_len=past_len,
+                cached_k=cached_k,
+            )
+            if kv_cache is not None:
+                kv_cache.dsa_k_cache[self.layer_idx] = k_idx_full.detach()
 
         q = self.q_proj(x).view(bsz, q_len, self.num_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(x).view(bsz, q_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
