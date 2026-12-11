@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Data, tokenizers, checkpoints & logs
+/data/
+/checkpoints/
+/outputs/
+/runs/
+/wandb/
+*.bin
+*.pt
+*.pth
+*.safetensors
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

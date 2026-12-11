@@ -1,0 +1,44 @@
+# Direct Preference Optimization (DPO) configuration
+stage: dpo
+init_from: checkpoints/sft/latest.pt
+output_dir: checkpoints/dpo
+seed: 42
+
+# Data (JSONL with {"prompt": ..., "chosen": ..., "rejected": ...})
+train_data: data/dpo/train.jsonl
+val_data: data/dpo/val.jsonl
+tokenizer_path: data/tokenizer/tokenizer.json
+seq_len: 512
+
+# DPO Hyperparameters
+dpo_beta: 0.1
+dpo_label_smoothing: 0.0
+
+# Optimization
+max_steps: 200
+batch_size: 2
+grad_accum_steps: 4
+learning_rate: 5.0e-6
+min_lr: 5.0e-7
+warmup_steps: 20
+weight_decay: 0.01
+beta1: 0.9
+beta2: 0.95
+grad_clip: 1.0
+
+# Precision & Performance
+dtype: auto
+compile: false
+grad_checkpointing: false
+distributed_strategy: ddp
+num_workers: 0
+
+# Logging & Checkpointing
+log_interval: 10
+eval_interval: 50
+eval_steps: 10
+save_interval: 100
+keep_last_n: 3
+log_backend: console
+wandb_project: wang-llm
+run_name: dpo-nano

@@ -1,0 +1,38 @@
+# Fast Apple Silicon (MPS) DPO alignment demo config initialized from demo_sft
+stage: dpo
+init_from: checkpoints/demo_sft/latest.pt
+output_dir: checkpoints/demo_dpo
+seed: 42
+
+train_data: data/dpo/train.jsonl
+val_data: data/dpo/val.jsonl
+tokenizer_path: data/tokenizer/tokenizer.json
+seq_len: 256
+
+dpo_beta: 0.1
+dpo_label_smoothing: 0.0
+
+max_steps: 30
+batch_size: 2
+grad_accum_steps: 2
+learning_rate: 2.0e-5
+min_lr: 2.0e-6
+warmup_steps: 5
+weight_decay: 0.01
+beta1: 0.9
+beta2: 0.95
+grad_clip: 1.0
+
+dtype: fp32
+compile: false
+grad_checkpointing: false
+distributed_strategy: ddp
+num_workers: 0
+
+log_interval: 10
+eval_interval: 30
+eval_steps: 5
+save_interval: 30
+keep_last_n: 2
+log_backend: console
+run_name: demo-mps-dpo
