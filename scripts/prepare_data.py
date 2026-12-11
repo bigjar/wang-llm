@@ -23,6 +23,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-chars", type=int, default=10, help="Drop documents shorter than this.")
     parser.add_argument("--no-dedup", action="store_true", help="Disable exact SHA-1 deduplication.")
     parser.add_argument("--text-field", default="text", help="JSONL text field name.")
+    parser.add_argument(
+        "--shard-size-tokens",
+        type=int,
+        default=0,
+        help="If > 0, stream into multiple shards of this many tokens + manifest.json (for 10B+ corpora).",
+    )
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
 
@@ -38,6 +44,7 @@ def main() -> None:
         deduplicate=not args.no_dedup,
         text_field=args.text_field,
         seed=args.seed,
+        shard_size_tokens=args.shard_size_tokens,
     )
     print(json.dumps(stats, indent=2, ensure_ascii=False))
 

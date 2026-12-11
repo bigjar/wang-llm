@@ -1,0 +1,36 @@
+# GRPO / RLVR (Reinforcement Learning with Verifiable Rewards) configuration
+stage: grpo
+init_from: checkpoints/sft/latest.pt
+output_dir: checkpoints/grpo
+seed: 42
+
+# JSONL with {"prompt": "...", "answer": "..."}
+train_data: data/grpo/train.jsonl
+tokenizer_path: data/tokenizer/tokenizer.json
+seq_len: 512
+
+# GRPO Hyperparameters
+grpo_group_size: 4
+grpo_clip_eps: 0.2
+grpo_kl_coef: 0.04
+grpo_max_new_tokens: 128
+grpo_temperature: 0.8
+grpo_top_p: 0.95
+grpo_verifier: math
+
+optimizer: adamw
+lr_scheduler: wsd
+max_steps: 200
+batch_size: 2
+learning_rate: 1.0e-5
+min_lr: 1.0e-6
+warmup_steps: 20
+weight_decay: 0.01
+grad_clip: 1.0
+
+dtype: auto
+log_interval: 5
+save_interval: 50
+keep_last_n: 3
+log_backend: console
+run_name: grpo-rlvr

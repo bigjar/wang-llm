@@ -1,0 +1,40 @@
+# 2026 Frontier Pre-training config: Muon+AdamW + WSD + Document-Boundary Isolation
+stage: pretrain
+output_dir: checkpoints/pretrain_2026
+seed: 42
+
+train_data: data/processed/train.bin
+val_data: data/processed/val.bin
+seq_len: 512
+isolate_documents: true
+
+optimizer: muon
+learning_rate: 1.0e-3
+muon_lr: 2.0e-3
+muon_momentum: 0.95
+lr_scheduler: wsd
+wsd_decay_type: 1-sqrt
+min_lr: 1.0e-4
+warmup_steps: 100
+
+max_steps: 2000
+batch_size: 8
+grad_accum_steps: 4
+weight_decay: 0.1
+beta1: 0.9
+beta2: 0.95
+grad_clip: 1.0
+
+dtype: auto
+compile: false
+grad_checkpointing: false
+distributed_strategy: ddp
+num_workers: 0
+
+log_interval: 10
+eval_interval: 200
+eval_steps: 20
+save_interval: 500
+keep_last_n: 3
+log_backend: console
+run_name: pretrain-2026
