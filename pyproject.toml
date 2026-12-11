@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wang-llm"
+version = "0.1.0"
+description = "An end-to-end, transparent, from-scratch LLM training and inference framework in pure PyTorch."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2.0",
+    "numpy>=1.26.0",
+    "pyyaml>=6.0.1",
+    "tokenizers>=0.19.0",
+    "tqdm>=4.66.0",
+    "safetensors>=0.4.0",
+]
+
+[project.optional-dependencies]
+serve = [
+    "fastapi>=0.111.0",
+    "uvicorn>=0.30.0",
+    "pydantic>=2.7.0",
+]
+logging = [
+    "tensorboard>=2.16.0",
+    "wandb>=0.17.0",
+]
+hf = [
+    "transformers>=4.42.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.5.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/wang_llm"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

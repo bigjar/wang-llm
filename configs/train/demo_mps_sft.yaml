@@ -1,0 +1,36 @@
+# Fast Apple Silicon (MPS) SFT demo config initialized from demo_pretrain
+stage: sft
+init_from: checkpoints/demo_pretrain/latest.pt
+output_dir: checkpoints/demo_sft
+seed: 42
+
+train_data: data/sft/train.jsonl
+val_data: data/sft/val.jsonl
+tokenizer_path: data/tokenizer/tokenizer.json
+seq_len: 256
+pack_sequences: true
+
+max_steps: 150
+batch_size: 4
+grad_accum_steps: 2
+learning_rate: 2.0e-4
+min_lr: 2.0e-5
+warmup_steps: 15
+weight_decay: 0.01
+beta1: 0.9
+beta2: 0.95
+grad_clip: 1.0
+
+dtype: fp32
+compile: false
+grad_checkpointing: false
+distributed_strategy: ddp
+num_workers: 0
+
+log_interval: 25
+eval_interval: 50
+eval_steps: 15
+save_interval: 150
+keep_last_n: 2
+log_backend: console
+run_name: demo-mps-sft

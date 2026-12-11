@@ -1,0 +1,16 @@
+# Example multi-source pretraining data mixture configuration
+# Can be passed to scripts/prepare_data.py or MemmapMixtureDataset
+tokenizer:
+  vocab_size: 16384
+  min_frequency: 2
+  output_dir: data/tokenizer
+
+pretrain:
+  val_ratio: 0.02
+  min_chars: 20
+  deduplicate: true
+  sources:
+    - name: general_zh_en
+      path: data/raw/pretrain.jsonl
+      text_field: text
+      weight: 1.0
