@@ -1,4 +1,4 @@
-"""Grouped-Query Attention (GQA) with PyTorch SDPA and KV-Cache support."""
+"""Grouped-Query Attention (GQA) with optional QK-Norm, PyTorch SDPA, and KV-Cache."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from torch import nn
 
 from wang_llm.model.cache import KVCache
 from wang_llm.model.config import ModelConfig
+from wang_llm.model.norm import RMSNorm
 from wang_llm.model.rope import apply_rotary_pos_emb
 
 
@@ -28,7 +29,7 @@ def repeat_kv(x: torch.Tensor, num_groups: int) -> torch.Tensor:
 
 
 class GroupedQueryAttention(nn.Module):
-    """Multi-head / Grouped-Query Self-Attention backed by FlashAttention/SDPA."""
+    """Multi-head / Grouped-Query Self-Attention with optional QK-Norm (Qwen3 / Gemma-3)."""
 
     def __init__(self, config: ModelConfig, layer_idx: int) -> None:
         super().__init__()
@@ -39,11 +40,20 @@ class GroupedQueryAttention(nn.Module):
         self.num_kv_groups = config.num_key_value_groups
         self.head_dim = config.head_dim
         self.attention_dropout = config.attention_dropout
+        self.use_qk_norm = config.use_qk_norm
 
         self.q_proj = nn.Linear(self.hidden_size, self.num_heads * self.head_dim, bias=False)
         self.k_proj = nn.Linear(self.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
         self.v_proj = nn.Linear(self.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
         self.o_proj = nn.Linear(self.num_heads * self.head_dim, self.hidden_size, bias=False)
+
+        if self.use_qk_norm:
+            self.q_norm: RMSNorm | None = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+            self.k_norm: RMSNorm | None = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        else:
+            self.q_norm = None
+            self.k_norm = None
+
         self.resid_dropout = (
             nn.Dropout(config.hidden_dropout) if config.hidden_dropout > 0.0 else nn.Identity()
         )
@@ -62,6 +72,10 @@ class GroupedQueryAttention(nn.Module):
         q = self.q_proj(x).view(bsz, q_len, self.num_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(x).view(bsz, q_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(x).view(bsz, q_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+
+        if self.q_norm is not None and self.k_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
 
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
 

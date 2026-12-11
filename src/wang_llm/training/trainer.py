@@ -14,13 +14,14 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset, DistributedSampler
 
 from wang_llm.model.config import ModelConfig
+from wang_llm.model.moe import compute_moe_load_stats
 from wang_llm.model.transformer import WangLLMForCausalLM
 from wang_llm.training.checkpoint import load_checkpoint, save_checkpoint
 from wang_llm.training.config import TrainConfig
 from wang_llm.training.distributed import DistributedContext, unwrap_model, wrap_model_distributed
 from wang_llm.training.logger import TrainingLogger
 from wang_llm.training.losses import compute_sequence_logprobs, dpo_loss
-from wang_llm.training.optimizer import CosineWarmupScheduler, build_optimizer
+from wang_llm.training.optimizer import build_optimizer, build_scheduler
 
 
 def _infinite_loader(
@@ -104,13 +105,19 @@ class Trainer:
             beta1=self.cfg.beta1,
             beta2=self.cfg.beta2,
             device_type=dist_ctx.device.type,
+            optimizer_type=self.cfg.optimizer,
+            muon_lr=self.cfg.muon_lr,
+            muon_momentum=self.cfg.muon_momentum,
         )
-        self.scheduler = CosineWarmupScheduler(
+        self.scheduler = build_scheduler(
             self.optimizer,
+            scheduler_type=self.cfg.lr_scheduler,
             max_lr=self.cfg.learning_rate,
             min_lr=self.cfg.min_lr,
             warmup_steps=self.cfg.warmup_steps,
             max_steps=self.cfg.max_steps,
+            wsd_decay_steps=self.cfg.wsd_decay_steps,
+            wsd_decay_type=self.cfg.wsd_decay_type,
         )
 
         use_scaler = dist_ctx.device.type == "cuda" and dist_ctx.amp_dtype == torch.float16
@@ -147,15 +154,20 @@ class Trainer:
         }
 
     def compute_loss(self, batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, dict[str, float], int]:
-        """Compute forward loss, extra metrics, and token count for one micro-batch."""
+        """Compute forward loss, extra metrics (MTP / MoE), and token count for one micro-batch."""
         out = self.model(
             input_ids=batch["input_ids"],
             attention_mask=batch.get("attention_mask"),
+            doc_ids=batch.get("doc_ids"),
             labels=batch["labels"],
         )
         assert out.loss is not None
+        extra: dict[str, float] = {}
+        if out.mtp_loss is not None:
+            extra["train/mtp_loss"] = float(out.mtp_loss.item())
+        extra.update(compute_moe_load_stats(unwrap_model(self.model)))
         tokens = int(batch["input_ids"].numel())
-        return out.loss, {}, tokens
+        return out.loss, extra, tokens
 
     @torch.no_grad()
     def evaluate(self) -> dict[str, float]:
@@ -199,6 +211,7 @@ class Trainer:
         self.logger.info(
             f"Starting {self.cfg.stage.upper()} | model={self.model_config.name} "
             f"({base_model.num_parameters() / 1e6:.2f}M params) | "
+            f"opt={self.cfg.optimizer} | sched={self.cfg.lr_scheduler} | "
             f"device={self.dist_ctx.device} | dtype={self.dist_ctx.amp_dtype} | "
             f"world_size={self.dist_ctx.world_size}"
         )
@@ -323,7 +336,6 @@ class DPOTrainer(Trainer):
             val_dataset=val_dataset,
             collate_fn=collate_fn,
         )
-        # Frozen copy of the initialized SFT model serves as the KL reference policy
         self.ref_model = copy.deepcopy(unwrap_model(self.model)).to(dist_ctx.device)
         self.ref_model.eval()
         for p in self.ref_model.parameters():

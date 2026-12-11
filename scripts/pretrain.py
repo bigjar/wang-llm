@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from wang_llm.data.pretrain_dataset import MemmapPretrainDataset
+from wang_llm.data.pretrain_dataset import ShardedMemmapDataset
 from wang_llm.model.config import ModelConfig
 from wang_llm.model.transformer import WangLLMForCausalLM
 from wang_llm.training.config import TrainConfig
@@ -26,6 +26,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--seq-len", type=int, default=None)
     parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--optimizer", choices=["adamw", "muon"], default=None)
+    parser.add_argument("--lr-scheduler", choices=["cosine", "wsd"], default=None)
+    parser.add_argument("--isolate-documents", action="store_true", default=None)
     parser.add_argument("--dtype", default=None)
     parser.add_argument("--device", default=None, help="Override device (cpu | mps | cuda:0).")
     return parser.parse_args()
@@ -53,15 +56,29 @@ def main() -> None:
         train_cfg.seq_len = args.seq_len
     if args.lr is not None:
         train_cfg.learning_rate = args.lr
+    if args.optimizer is not None:
+        train_cfg.optimizer = args.optimizer
+    if args.lr_scheduler is not None:
+        train_cfg.lr_scheduler = args.lr_scheduler
+    if args.isolate_documents:
+        train_cfg.isolate_documents = True
     if args.dtype is not None:
         train_cfg.dtype = args.dtype
 
     dist_ctx = setup_distributed(dtype=train_cfg.dtype, device_override=args.device)
     try:
         seed_everything(train_cfg.seed, rank=dist_ctx.rank)
-        train_ds = MemmapPretrainDataset(train_cfg.train_data, seq_len=train_cfg.seq_len)
+        train_ds = ShardedMemmapDataset(
+            train_cfg.train_data,
+            seq_len=train_cfg.seq_len,
+            isolate_documents=train_cfg.isolate_documents,
+        )
         val_ds = (
-            MemmapPretrainDataset(train_cfg.val_data, seq_len=train_cfg.seq_len)
+            ShardedMemmapDataset(
+                train_cfg.val_data,
+                seq_len=train_cfg.seq_len,
+                isolate_documents=train_cfg.isolate_documents,
+            )
             if train_cfg.val_data and Path(train_cfg.val_data).exists()
             else None
         )

@@ -1,4 +1,4 @@
-"""Export WangLLM checkpoints to standard HuggingFace LlamaForCausalLM format."""
+"""Export dense WangLLM checkpoints to HuggingFace LlamaForCausalLM / Qwen3ForCausalLM format."""
 
 from __future__ import annotations
 
@@ -16,7 +16,12 @@ def convert_state_dict_to_hf_llama(
     state_dict: dict[str, torch.Tensor],
     config: ModelConfig,
 ) -> dict[str, torch.Tensor]:
-    """Map WangLLM parameter names directly to HuggingFace LlamaForCausalLM names."""
+    """Map dense WangLLM parameter names directly to HuggingFace Llama / Qwen3 names."""
+    if config.is_moe:
+        raise ValueError(
+            "Direct Llama/Qwen3 dense HF export is only supported for dense models (num_experts=0)."
+        )
+
     hf_sd: dict[str, torch.Tensor] = {}
 
     hf_sd["model.embed_tokens.weight"] = state_dict["tok_embeddings.weight"].contiguous()
@@ -25,7 +30,6 @@ def convert_state_dict_to_hf_llama(
     if not config.tie_word_embeddings:
         hf_sd["lm_head.weight"] = state_dict["lm_head.weight"].contiguous()
     else:
-        # safetensors disallows shared memory aliases; clone only if explicitly needed
         hf_sd["lm_head.weight"] = state_dict["tok_embeddings.weight"].clone().contiguous()
 
     for i in range(config.num_hidden_layers):
@@ -36,6 +40,9 @@ def convert_state_dict_to_hf_llama(
         hf_sd[f"{dst}.self_attn.k_proj.weight"] = state_dict[f"{src}.attn.k_proj.weight"].contiguous()
         hf_sd[f"{dst}.self_attn.v_proj.weight"] = state_dict[f"{src}.attn.v_proj.weight"].contiguous()
         hf_sd[f"{dst}.self_attn.o_proj.weight"] = state_dict[f"{src}.attn.o_proj.weight"].contiguous()
+        if config.use_qk_norm:
+            hf_sd[f"{dst}.self_attn.q_norm.weight"] = state_dict[f"{src}.attn.q_norm.weight"].contiguous()
+            hf_sd[f"{dst}.self_attn.k_norm.weight"] = state_dict[f"{src}.attn.k_norm.weight"].contiguous()
         hf_sd[f"{dst}.post_attention_layernorm.weight"] = state_dict[f"{src}.ffn_norm.weight"].contiguous()
         hf_sd[f"{dst}.mlp.gate_proj.weight"] = state_dict[f"{src}.mlp.gate_proj.weight"].contiguous()
         hf_sd[f"{dst}.mlp.up_proj.weight"] = state_dict[f"{src}.mlp.up_proj.weight"].contiguous()
@@ -49,7 +56,7 @@ def export_checkpoint_to_hf(
     output_dir: str | Path,
     tokenizer_path: str | Path | None = None,
 ) -> Path:
-    """Export a `.pt` checkpoint to a HuggingFace Llama-compatible directory (`model.safetensors`)."""
+    """Export a `.pt` checkpoint to a HuggingFace-compatible directory (`model.safetensors`)."""
     ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     config = ModelConfig.from_dict(ckpt["model_config"])
     hf_sd = convert_state_dict_to_hf_llama(ckpt["model_state_dict"], config)
@@ -59,15 +66,17 @@ def export_checkpoint_to_hf(
 
     save_file(hf_sd, str(output_dir / "model.safetensors"))
 
+    is_qwen3 = config.use_qk_norm
     hf_config = {
-        "architectures": ["LlamaForCausalLM"],
-        "model_type": "llama",
+        "architectures": ["Qwen3ForCausalLM" if is_qwen3 else "LlamaForCausalLM"],
+        "model_type": "qwen3" if is_qwen3 else "llama",
         "vocab_size": config.vocab_size,
         "hidden_size": config.hidden_size,
         "intermediate_size": config.intermediate_size,
         "num_hidden_layers": config.num_hidden_layers,
         "num_attention_heads": config.num_attention_heads,
         "num_key_value_heads": config.num_key_value_heads,
+        "head_dim": config.head_dim,
         "max_position_embeddings": config.max_position_embeddings,
         "rope_theta": config.rope_theta,
         "rms_norm_eps": config.rms_norm_eps,

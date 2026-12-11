@@ -1,4 +1,4 @@
-"""Supervised Fine-Tuning (SFT) conversation dataset with Assistant-only Loss Mask."""
+"""Supervised Fine-Tuning (SFT) dataset with Assistant-only Loss Mask and doc-isolated packing."""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ def normalize_sft_record(record: dict[str, Any]) -> list[dict[str, str]]:
 
 
 class SFTDataset(Dataset):
-    """Dataset of ChatML conversations with optional sequence packing."""
+    """Dataset of ChatML conversations with optional document-isolated sequence packing."""
 
     def __init__(
         self,
@@ -62,7 +62,8 @@ class SFTDataset(Dataset):
 
         self.tokenizer = tokenizer
         self.seq_len = seq_len
-        self.samples: list[tuple[list[int], list[int]]] = []
+        self.pack_sequences = pack_sequences
+        self.samples: list[tuple[list[int], list[int], list[int] | None]] = []
 
         raw_samples: list[tuple[list[int], list[int]]] = []
         with open(self.jsonl_path, "r", encoding="utf-8") as f:
@@ -72,7 +73,6 @@ class SFTDataset(Dataset):
                     continue
                 messages = normalize_sft_record(json.loads(line))
                 input_ids, labels = tokenizer.encode_chat_for_sft(messages, max_length=seq_len)
-                # Keep only samples that have at least one supervised assistant token
                 if len(input_ids) >= 2 and any(t != -100 for t in labels[1:]):
                     raw_samples.append((input_ids, labels))
 
@@ -82,37 +82,47 @@ class SFTDataset(Dataset):
         if pack_sequences:
             self.samples = self._pack(raw_samples, seq_len)
         else:
-            self.samples = raw_samples
+            self.samples = [(ids, labs, None) for ids, labs in raw_samples]
 
     @staticmethod
     def _pack(
         samples: list[tuple[list[int], list[int]]],
         seq_len: int,
-    ) -> list[tuple[list[int], list[int]]]:
-        """Greedily concatenate short conversations up to `seq_len`."""
-        packed: list[tuple[list[int], list[int]]] = []
+    ) -> list[tuple[list[int], list[int], list[int] | None]]:
+        """Greedily pack short conversations up to `seq_len` while tracking `doc_ids`."""
+        packed: list[tuple[list[int], list[int], list[int] | None]] = []
         cur_ids: list[int] = []
         cur_labels: list[int] = []
+        cur_doc_ids: list[int] = []
+        doc_counter = 0
+
         for ids, labs in samples:
             if len(cur_ids) + len(ids) > seq_len and cur_ids:
-                packed.append((cur_ids, cur_labels))
-                cur_ids, cur_labels = [], []
+                packed.append((cur_ids, cur_labels, cur_doc_ids))
+                cur_ids, cur_labels, cur_doc_ids = [], [], []
+                doc_counter = 0
             cur_ids.extend(ids)
             cur_labels.extend(labs)
+            cur_doc_ids.extend([doc_counter] * len(ids))
+            doc_counter += 1
+
         if cur_ids:
-            packed.append((cur_ids, cur_labels))
+            packed.append((cur_ids, cur_labels, cur_doc_ids))
         return packed
 
     def __len__(self) -> int:
         return len(self.samples)
 
     def __getitem__(self, idx: int) -> dict[str, list[int]]:
-        input_ids, labels = self.samples[idx]
-        return {"input_ids": input_ids, "labels": labels}
+        input_ids, labels, doc_ids = self.samples[idx]
+        item: dict[str, list[int]] = {"input_ids": input_ids, "labels": labels}
+        if doc_ids is not None:
+            item["doc_ids"] = doc_ids
+        return item
 
 
 class SFTCollator:
-    """Dynamic right-padding collator for SFT batches."""
+    """Dynamic right-padding collator for SFT batches (preserves `doc_ids` when packed)."""
 
     def __init__(self, pad_token_id: int, pad_to_multiple_of: int | None = 8) -> None:
         self.pad_token_id = pad_token_id
@@ -129,15 +139,23 @@ class SFTCollator:
         input_ids = torch.full((bsz, max_len), self.pad_token_id, dtype=torch.long)
         labels = torch.full((bsz, max_len), -100, dtype=torch.long)
         attention_mask = torch.zeros((bsz, max_len), dtype=torch.long)
+        has_doc_ids = any("doc_ids" in item for item in batch)
+        doc_ids = torch.full((bsz, max_len), -1, dtype=torch.long) if has_doc_ids else None
 
         for i, item in enumerate(batch):
             seq_len = len(item["input_ids"])
             input_ids[i, :seq_len] = torch.tensor(item["input_ids"], dtype=torch.long)
             labels[i, :seq_len] = torch.tensor(item["labels"], dtype=torch.long)
             attention_mask[i, :seq_len] = 1
+            if doc_ids is not None:
+                d_ids = item.get("doc_ids") or ([0] * seq_len)
+                doc_ids[i, :seq_len] = torch.tensor(d_ids, dtype=torch.long)
 
-        return {
+        out: dict[str, torch.Tensor] = {
             "input_ids": input_ids,
             "labels": labels,
             "attention_mask": attention_mask,
         }
+        if doc_ids is not None:
+            out["doc_ids"] = doc_ids
+        return out

@@ -11,9 +11,9 @@ import yaml
 
 @dataclass
 class TrainConfig:
-    """Unified configuration for Pre-training, SFT, and DPO stages."""
+    """Unified configuration for Pre-training, SFT, DPO, and GRPO stages."""
 
-    stage: str = "pretrain"  # pretrain | sft | dpo
+    stage: str = "pretrain"  # pretrain | sft | dpo | grpo
     output_dir: str = "checkpoints/pretrain"
     init_from: str | None = None
     resume_from: str | None = None
@@ -25,8 +25,16 @@ class TrainConfig:
     tokenizer_path: str | None = None
     seq_len: int = 512
     pack_sequences: bool = False
+    isolate_documents: bool = False
 
-    # Optimization
+    # Optimization (AdamW or Muon + Cosine or WSD)
+    optimizer: str = "adamw"  # adamw | muon
+    muon_lr: float | None = None
+    muon_momentum: float = 0.95
+    lr_scheduler: str = "cosine"  # cosine | wsd
+    wsd_decay_steps: int | None = None
+    wsd_decay_type: str = "1-sqrt"  # 1-sqrt | cosine
+
     max_steps: int = 1000
     batch_size: int = 8
     grad_accum_steps: int = 1
@@ -41,6 +49,15 @@ class TrainConfig:
     # DPO specific
     dpo_beta: float = 0.1
     dpo_label_smoothing: float = 0.0
+
+    # GRPO / RLVR specific
+    grpo_group_size: int = 4
+    grpo_clip_eps: float = 0.2
+    grpo_kl_coef: float = 0.04
+    grpo_max_new_tokens: int = 128
+    grpo_temperature: float = 0.8
+    grpo_top_p: float = 0.95
+    grpo_verifier: str = "math"  # math | exact
 
     # Precision & Distributed
     dtype: str = "auto"  # auto | bf16 | fp16 | fp32
