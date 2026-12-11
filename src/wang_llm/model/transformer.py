@@ -14,6 +14,8 @@ from torch.utils.checkpoint import checkpoint as grad_checkpoint
 from wang_llm.model.attention import GroupedQueryAttention
 from wang_llm.model.cache import KVCache
 from wang_llm.model.config import ModelConfig
+from wang_llm.model.engram import EngramMemory
+from wang_llm.model.mhc import MHCConnection
 from wang_llm.model.mlp import SwiGLU
 from wang_llm.model.moe import DeepSeekMoE
 from wang_llm.model.norm import RMSNorm
@@ -31,17 +33,11 @@ class CausalLMOutput:
 
 
 def compute_position_ids_from_doc_ids(doc_ids: torch.Tensor) -> torch.Tensor:
-    """Reset RoPE position IDs to 0 at the start of every packed document.
-
-    Example:
-        doc_ids = [[0, 0, 0, 1, 1, 2, 2, 2]]
-        pos_ids = [[0, 1, 2, 0, 1, 0, 1, 2]]
-    """
+    """Reset RoPE position IDs to 0 at the start of every packed document."""
     bsz, seq_len = doc_ids.shape
     pos_ids = torch.zeros_like(doc_ids, dtype=torch.long)
     for b in range(bsz):
         row = doc_ids[b]
-        # Identify positions where document ID changes
         is_new = torch.ones(seq_len, dtype=torch.bool, device=doc_ids.device)
         if seq_len > 1:
             is_new[1:] = row[1:] != row[:-1]
@@ -54,11 +50,33 @@ def compute_position_ids_from_doc_ids(doc_ids: torch.Tensor) -> torch.Tensor:
 
 
 class TransformerBlock(nn.Module):
-    """Single Pre-Norm Decoder Transformer layer (Dense SwiGLU or DeepSeek-V3 MoE)."""
+    """Single Pre-Norm Decoder Transformer layer supporting Dense/MoE, Engram, DSA, and mHC."""
 
-    def __init__(self, config: ModelConfig, layer_idx: int) -> None:
+    def __init__(
+        self,
+        config: ModelConfig,
+        layer_idx: int,
+        enable_engram: bool = False,
+        enable_mhc: bool = False,
+    ) -> None:
         super().__init__()
         self.layer_idx = layer_idx
+        self.use_mhc = enable_mhc and config.use_mhc
+
+        self.engram: EngramMemory | None = (
+            EngramMemory(
+                hidden_size=config.hidden_size,
+                max_ngram=config.engram_max_ngram,
+                num_heads=config.engram_num_heads,
+                table_size=config.engram_table_size,
+                head_dim=config.engram_head_dim,
+                conv_kernel_size=config.engram_conv_kernel_size,
+                rms_norm_eps=config.rms_norm_eps,
+            )
+            if enable_engram
+            else None
+        )
+
         self.attn_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.attn = GroupedQueryAttention(config, layer_idx=layer_idx)
         self.ffn_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -72,6 +90,55 @@ class TransformerBlock(nn.Module):
             )
         )
 
+        if self.use_mhc:
+            self.engram_mhc: MHCConnection | None = (
+                MHCConnection(
+                    hidden_size=config.hidden_size,
+                    num_streams=config.mhc_num_streams,
+                    sinkhorn_iters=config.mhc_sinkhorn_iters,
+                    rms_norm_eps=config.rms_norm_eps,
+                )
+                if self.engram is not None
+                else None
+            )
+            self.attn_mhc: MHCConnection | None = MHCConnection(
+                hidden_size=config.hidden_size,
+                num_streams=config.mhc_num_streams,
+                sinkhorn_iters=config.mhc_sinkhorn_iters,
+                rms_norm_eps=config.rms_norm_eps,
+            )
+            self.ffn_mhc: MHCConnection | None = MHCConnection(
+                hidden_size=config.hidden_size,
+                num_streams=config.mhc_num_streams,
+                sinkhorn_iters=config.mhc_sinkhorn_iters,
+                rms_norm_eps=config.rms_norm_eps,
+            )
+        else:
+            self.engram_mhc = None
+            self.attn_mhc = None
+            self.ffn_mhc = None
+
+    def _run_engram(
+        self,
+        h: torch.Tensor,
+        token_ids: torch.Tensor,
+        doc_ids: torch.Tensor | None,
+        engram_prefix: torch.Tensor | None,
+        kv_cache: KVCache | None,
+    ) -> torch.Tensor:
+        assert self.engram is not None
+        conv_state = kv_cache.engram_conv_states.get(self.layer_idx) if kv_cache is not None else None
+        delta, new_conv_state = self.engram(
+            hidden_states=h,
+            token_ids=token_ids,
+            doc_ids=doc_ids,
+            prefix_tokens=engram_prefix,
+            conv_state=conv_state,
+        )
+        if kv_cache is not None:
+            kv_cache.engram_conv_states[self.layer_idx] = new_conv_state
+        return delta
+
     def forward(
         self,
         x: torch.Tensor,
@@ -80,7 +147,40 @@ class TransformerBlock(nn.Module):
         attn_mask: torch.Tensor | None = None,
         is_causal: bool = True,
         kv_cache: KVCache | None = None,
+        position_ids: torch.Tensor | None = None,
+        token_ids: torch.Tensor | None = None,
+        doc_ids: torch.Tensor | None = None,
+        engram_prefix: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if self.use_mhc:
+            assert self.attn_mhc is not None and self.ffn_mhc is not None
+            if self.engram is not None and token_ids is not None:
+                assert self.engram_mhc is not None
+                u_e, h_post_e, h_res_e = self.engram_mhc.pre_mix(x)
+                delta_e = self._run_engram(u_e, token_ids, doc_ids, engram_prefix, kv_cache)
+                x = self.engram_mhc.post_mix(x, delta_e, h_post_e, h_res_e)
+
+            u_a, h_post_a, h_res_a = self.attn_mhc.pre_mix(x)
+            y_a = self.attn(
+                self.attn_norm(u_a),
+                cos=cos,
+                sin=sin,
+                attn_mask=attn_mask,
+                is_causal=is_causal,
+                kv_cache=kv_cache,
+                position_ids=position_ids,
+            )
+            x = self.attn_mhc.post_mix(x, y_a, h_post_a, h_res_a)
+
+            u_f, h_post_f, h_res_f = self.ffn_mhc.pre_mix(x)
+            y_f = self.mlp(self.ffn_norm(u_f))
+            x = self.ffn_mhc.post_mix(x, y_f, h_post_f, h_res_f)
+            return x
+
+        # Standard single-stream residual path
+        if self.engram is not None and token_ids is not None:
+            x = x + self._run_engram(x, token_ids, doc_ids, engram_prefix, kv_cache)
+
         x = x + self.attn(
             self.attn_norm(x),
             cos=cos,
@@ -88,24 +188,26 @@ class TransformerBlock(nn.Module):
             attn_mask=attn_mask,
             is_causal=is_causal,
             kv_cache=kv_cache,
+            position_ids=position_ids,
         )
         x = x + self.mlp(self.ffn_norm(x))
         return x
 
 
 class MTPModule(nn.Module):
-    """DeepSeek-V3 Multi-Token Prediction module for predicting future token `t + 1 + k`.
-
-    Combines normalized hidden state `h_t` with normalized ground-truth embedding `e_{t+k}`,
-    projects back to `hidden_size`, and runs one TransformerBlock before the shared `lm_head`.
-    """
+    """DeepSeek-V3/V4 Multi-Token Prediction module for predicting future token `t + 1 + k`."""
 
     def __init__(self, config: ModelConfig, depth_idx: int) -> None:
         super().__init__()
         self.h_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.emb_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.proj = nn.Linear(2 * config.hidden_size, config.hidden_size, bias=False)
-        self.block = TransformerBlock(config, layer_idx=config.num_hidden_layers + depth_idx)
+        self.block = TransformerBlock(
+            config,
+            layer_idx=config.num_hidden_layers + depth_idx,
+            enable_engram=False,
+            enable_mhc=False,
+        )
 
     def forward(
         self,
@@ -115,14 +217,22 @@ class MTPModule(nn.Module):
         sin: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
         is_causal: bool = True,
+        position_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         fused = torch.cat([self.h_norm(prev_hidden), self.emb_norm(next_token_embeds)], dim=-1)
         x = self.proj(fused)
-        return self.block(x, cos=cos, sin=sin, attn_mask=attn_mask, is_causal=is_causal)
+        return self.block(
+            x,
+            cos=cos,
+            sin=sin,
+            attn_mask=attn_mask,
+            is_causal=is_causal,
+            position_ids=position_ids,
+        )
 
 
 class WangLLMForCausalLM(nn.Module):
-    """Modern Decoder-Only Causal LM (Llama-3 / Qwen-3 / DeepSeek-V3 architecture)."""
+    """Modern Decoder-Only Causal LM (Llama-3 / Qwen-3 / DeepSeek-V4 architecture)."""
 
     def __init__(self, config: ModelConfig) -> None:
         super().__init__()
@@ -138,8 +248,17 @@ class WangLLMForCausalLM(nn.Module):
             max_position_embeddings=config.max_position_embeddings,
             theta=config.rope_theta,
         )
+        engram_layers = config.effective_engram_layers
         self.layers = nn.ModuleList(
-            [TransformerBlock(config, layer_idx=i) for i in range(config.num_hidden_layers)]
+            [
+                TransformerBlock(
+                    config,
+                    layer_idx=i,
+                    enable_engram=(i in engram_layers),
+                    enable_mhc=config.use_mhc,
+                )
+                for i in range(config.num_hidden_layers)
+            ]
         )
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
@@ -209,14 +328,6 @@ class WangLLMForCausalLM(nn.Module):
         doc_ids: torch.Tensor | None,
         device: torch.device,
     ) -> tuple[torch.Tensor | None, bool]:
-        """Build optimal SDPA mask arguments: `(attn_mask, is_causal)`.
-
-        Supports:
-          - Fast FlashAttention path (`attn_mask=None`) when no padding or doc packing is present.
-          - Padding masks (`attention_mask`: `[B, kv_len]`).
-          - Document-boundary isolated packing (`doc_ids`: `[B, q_len]`), preventing tokens from
-            different packed documents from attending to each other.
-        """
         kv_len = past_len + q_len
         if attention_mask is None and doc_ids is None:
             if past_len == 0:
@@ -248,7 +359,6 @@ class WangLLMForCausalLM(nn.Module):
             key_valid = attention_mask.bool()[:, None, None, :]
             combined = combined & key_valid
 
-        # Guard against all-False rows (e.g. left-padded query tokens) which cause NaN in softmax
         empty_rows = ~combined.any(dim=-1, keepdim=True)
         if empty_rows.any():
             diag = (k_pos == q_pos).unsqueeze(0).unsqueeze(0)
@@ -279,9 +389,19 @@ class WangLLMForCausalLM(nn.Module):
                     .expand(bsz, q_len)
                 )
 
+        engram_pad_len = self.config.engram_max_ngram - 1 if self.config.use_engram else 0
+        engram_prefix = (
+            kv_cache.get_engram_prefix(engram_pad_len, bsz, device)
+            if (kv_cache is not None and engram_pad_len > 0)
+            else None
+        )
+
         tok_embeds = self.tok_embeddings(input_ids)
         x = self.emb_dropout(tok_embeds)
-        cos, sin = self.rotary_emb(position_ids, dtype=x.dtype)
+        if self.config.use_mhc:
+            x = x.unsqueeze(2).expand(-1, -1, self.config.mhc_num_streams, -1).contiguous()
+
+        cos, sin = self.rotary_emb(position_ids, dtype=tok_embeds.dtype)
         attn_mask, is_causal = self._build_attention_mask(
             bsz=bsz,
             q_len=q_len,
@@ -302,6 +422,10 @@ class WangLLMForCausalLM(nn.Module):
                     attn_mask,
                     is_causal,
                     None,
+                    position_ids,
+                    input_ids,
+                    doc_ids,
+                    engram_prefix,
                     use_reentrant=False,
                 )
             else:
@@ -312,9 +436,16 @@ class WangLLMForCausalLM(nn.Module):
                     attn_mask=attn_mask,
                     is_causal=is_causal,
                     kv_cache=kv_cache,
+                    position_ids=position_ids,
+                    token_ids=input_ids,
+                    doc_ids=doc_ids,
+                    engram_prefix=engram_prefix,
                 )
 
-        main_hidden = x
+        if kv_cache is not None and engram_pad_len > 0:
+            kv_cache.update_recent_tokens(input_ids, engram_pad_len)
+
+        main_hidden = x.mean(dim=2) if self.config.use_mhc else x
         logits = self.lm_head(self.norm(main_hidden))
 
         loss: torch.Tensor | None = None
@@ -329,13 +460,10 @@ class WangLLMForCausalLM(nn.Module):
             )
             loss = main_loss
 
-            # Multi-Token Prediction auxiliary losses (DeepSeek-V3)
             if len(self.mtp_modules) > 0 and q_len > len(self.mtp_modules) + 1:
                 mtp_losses: list[torch.Tensor] = []
                 prev_h = main_hidden
                 for k, mtp in enumerate(self.mtp_modules, start=1):
-                    # At depth k, predict token at t + 1 + k using prev_h[:, :-1] and emb(x_{t+k})
-                    # Slice length shrinks by 1 per depth: L_k = q_len - k
                     cur_len = q_len - k
                     if cur_len < 2:
                         break
@@ -343,6 +471,7 @@ class WangLLMForCausalLM(nn.Module):
                     next_emb = tok_embeds[:, k : k + cur_len, :]
                     cos_k = cos[:, :, :cur_len, :]
                     sin_k = sin[:, :, :cur_len, :]
+                    pos_k = position_ids[:, :cur_len]
                     mask_k = (
                         attn_mask[:, :, :cur_len, :cur_len]
                         if attn_mask is not None
@@ -355,11 +484,10 @@ class WangLLMForCausalLM(nn.Module):
                         sin=sin_k,
                         attn_mask=mask_k,
                         is_causal=is_causal if mask_k is None else False,
+                        position_ids=pos_k,
                     )
                     logits_k = self.lm_head(self.norm(h_k))
-                    # Predict labels shifted by (k + 1): logits_k[:, :-1] predicts labels[:, k+1:]
                     target_k = labels[:, k + 1 : k + cur_len].contiguous()
-                    # Mask cross-document MTP targets if doc_ids is provided
                     if doc_ids is not None:
                         same_doc_k = doc_ids[:, : cur_len - 1] == doc_ids[:, k + 1 : k + cur_len]
                         target_k = torch.where(same_doc_k, target_k, torch.full_like(target_k, -100))

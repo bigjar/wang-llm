@@ -161,7 +161,9 @@ def build_optimizer(
             if not param.requires_grad or id(param) in seen:
                 continue
             seen.add(id(param))
-            is_emb_or_head = "tok_embeddings" in name or "lm_head" in name
+            is_emb_or_head = (
+                "tok_embeddings" in name or "lm_head" in name or "engram.tables" in name
+            )
             if param.ndim == 2 and not is_emb_or_head:
                 muon_params.append(param)
             elif param.ndim >= 2:

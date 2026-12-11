@@ -8,12 +8,15 @@
 
 ## 核心特性（2026 前沿对齐）
 
-- **现代主干与前沿架构**：
+- **现代主干与 2026 前沿架构（对齐 DeepSeek-V4 / V4.1 & Qwen3）**：
   - 基础组件：Pre-Norm `RMSNorm` + `RoPE` + `GQA` + PyTorch `SDPA / FlashAttention` + `SwiGLU` + 可选 Weight Tying。
-  - **QK-Norm**（Qwen3 / Gemma-3 标配）：在 RoPE 之前对 Q/K 做 per-head RMSNorm，显著提升高学习率与深层训练稳定性。
-  - **细粒度 MoE + 无辅助损失负载均衡**（DeepSeek-V3 范式）：支持 Shared Expert + Top-K Routed Experts 与非梯度动态偏置均衡（不污染 LM Loss）。
-  - **MTP（Multi-Token Prediction）**（DeepSeek-V3 范式）：多步未来 Token 辅助预测头，提升预训练数据效率。
-  - **文档边界隔离 Packing**：通过 `doc_ids` 精确屏蔽跨文档注意力并按文档重置 RoPE 位置编码，彻底消除 Packing 污染。
+  - **mHC（Manifold-Constrained Hyper-Connections）**（DeepSeek-V4）：多流并行残差 + **Sinkhorn-Knopp 双随机矩阵流形投影**（保证 $\|\mathbf{H}_{\text{res}}\|_2 \le 1$，彻底解决超连接深层梯度爆炸）。
+  - **Engram 条件记忆**（DeepSeek-V4）：$O(1)$ 多头素数哈希 N-gram 查表记忆 + 上下文 Sigmoid 门控 + 因果深度可分离 `Conv1d`，将静态知识记忆从 MoE 算力中卸载（完整支持 KV-Cache 无损增量推理）。
+  - **DSA 稀疏注意力**（DeepSeek-V3.2 / V4）：轻量级 ReLU **Lightning Indexer** 动态筛选 Top-K 历史 Token，将超长上下文注意力复杂度降至 $O(L \cdot K)$。
+  - **QK-Norm**（Qwen3 / Gemma-3）：在 RoPE 之前对 Q/K 做 per-head RMSNorm，显著提升高学习率稳定性。
+  - **细粒度 MoE + 无辅助损失负载均衡**（DeepSeek-V3/V4）：Shared Expert + Top-K Routed Experts 与非梯度动态偏置均衡。
+  - **MTP（Multi-Token Prediction）**（DeepSeek-V3/V4）：多步未来 Token 辅助预测头。
+  - **文档边界隔离 Packing**：通过 `doc_ids` 精确屏蔽跨文档注意力并按文档重置 RoPE 位置编码。
 - **前沿优化器与调度器**：
   - **Muon + AdamW 混合优化器**（Keller Jordan / Kimi K2 Moonlight 配方）：隐藏层 2D 矩阵权重使用 5 步 Newton-Schulz 正交化 + RMS 对齐缩放，Embedding/Norm 使用 AdamW。
   - **WSD（Warmup-Stable-Decay）调度器**：支持持续预训练平台期与最后阶段高质量数据退火（`1-sqrt` / `cosine`）。
@@ -44,7 +47,8 @@ uv sync --extra dev --extra serve --extra logging
 | 配置文件 | 参数量 (约) | 架构特性 | 词表 | 上下文 | 适用场景 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `nano.yaml` | ~25M | Dense + GQA + RoPE + SwiGLU | 16K | 1024 | Mac (MPS) / CPU 快速验证 |
-| `nano_2026.yaml` | ~28M (~17M 激活) | **QK-Norm + DeepSeek MoE + MTP** | 16K | 1024 | Mac (MPS) 体验 2026 前沿全家桶 |
+| `nano_2026.yaml` | ~30M (~17M 激活) | QK-Norm + DeepSeek MoE + MTP | 16K | 1024 | Mac (MPS) 体验 MoE + MTP |
+| `nano_v4.yaml` | ~35M | **DeepSeek-V4 全家桶（mHC + Engram + DSA + MoE + MTP + QK-Norm）** | 16K | 1024 | Mac (MPS) 体验 V4/V4.1 核心架构 |
 | `small.yaml` | ~125M | Dense + GQA | 32K | 2048 | 单张 RTX 4090 / A100 |
 | `medium.yaml` | ~500M | Dense + GQA | 32K | 2048 | 单张 A100 / 多张 4090 |
 | `1b.yaml` | ~1.1B | Dense + GQA (Llama-style) | 32K | 4096 | 多卡 A100 / H100 (DDP / FSDP) |
@@ -95,9 +99,9 @@ uv run python scripts/prepare_data.py \
 ### 3. 预训练（Pre-training）
 
 ```bash
-# 2026 前沿配置：QK-Norm + DeepSeek MoE + MTP + Muon 优化器 + WSD + 文档边界隔离
+# DeepSeek-V4 全家桶（mHC + Engram + DSA + QK-Norm + MoE + MTP + Muon + WSD + 文档边界隔离）
 uv run python scripts/pretrain.py \
-  --model-config configs/model/nano_2026.yaml \
+  --model-config configs/model/nano_v4.yaml \
   --train-config configs/train/pretrain_2026.yaml
 
 # 云端多卡 GPU 1.5B FSDP 训练
